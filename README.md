@@ -130,3 +130,17 @@ Optionen: `--width`, `--base`, `--depth`, `--resolution`, `--gamma`, `--blur`,
 - Kreise, Rundungen und Splines werden beim Zeichnen in feine Polygonzüge umgewandelt;
   Spiegeln und Kopieren wirken dadurch auf alle Elemente gleich.
 - Der Rastermaßstab folgt der eingestellten Breite (mm); Skizzen bleiben am Bild verankert.
+
+## Fehlerbehebung
+
+| Problem | Ursache | Lösung |
+|---|---|---|
+| Desktop-Starter: Fenster blitzt kurz auf und schließt sich | Pakete (`cadquery`, `numpy`, `Pillow`) sind nicht installiert; `pythonw` bricht lautlos ab | Eingabeaufforderung im Projektordner öffnen: `pip install -r requirements.txt` |
+| Meldung „Python wurde nicht gefunden“ | Python fehlt oder PATH-Haken beim Setup gefehlt | Python von python.org installieren, Option „Add python.exe to PATH“ aktivieren |
+| Meldung „Python was not found“ (Microsoft Store) | Store-Stellvertreter statt echter Installation | Python von python.org installieren; unter „Einstellungen → Apps“ die App-Installer-Aliasse deaktivieren |
+| GUI startet, aber Fenster bleibt leer / Bild fehlt | Auflösung zu hoch oder Vorschau nicht aktualisiert | „Auflösung (Pixel)“ auf 100–120 senken, „Vorschau aktualisieren“ klicken |
+
+Der Starter prüft beim Start automatisch, ob alle Pakete vorhanden sind. Schlägt
+die Prüfung fehl, erscheint die Fehlermeldung im Fenster (statt lautlosem Abbruch)
+sowie der Lösungshinweis; zusätzlich wird die Meldung in
+`%TEMP%\lithophane_start.log` geschrieben.
