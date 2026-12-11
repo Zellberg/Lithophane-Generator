@@ -65,6 +65,14 @@ Motiv zeichnen, die das berechnete Lithophan begrenzen.
 
 ## Installation
 
+**Wichtig: Python-Version.** Benötigt wird Python **3.10 bis 3.13**. Neuere
+Versionen (3.14, 3.15) werden von `cadquery` bzw. dessen OpenCascade-Bindung
+`OCP` noch nicht unterstützt — `pip install` endet dann mit
+„Could not find a version that satisfies the requirement OCP“. Passt die
+Version nicht, zusätzlich eine passende Version von python.org installieren
+(kann parallel existieren) und die Umgebung damit neu anlegen:
+`py -3.12 -m venv .venv`
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
