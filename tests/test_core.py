@@ -13,9 +13,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lithophane.core import (  # noqa: E402
     LithophaneParams,
     generate,
+    RELIEF_AWAY,
+    RELIEF_TOWARD,
+    _thickness_and_mask,
     describe_model,
     format_aspect_ratio,
     format_bytes,
+    rotate_image,
+    rotate_point,
+    rotate_vector,
     generate_separate,
     load_heightmap,
     numbered_output_paths,
@@ -171,7 +177,85 @@ def test_formatting() -> None:
     assert format_bytes(3 * 1024 ** 2) == "3.0 MB"
 
 
+def test_rotation_mapping_matches_image() -> None:
+    """rotate_point muss exakt dorthin zeigen, wohin rotate_image einen Punkt dreht."""
+    base = Image.new("L", (80, 50), 255)
+    for x in range(20, 23):
+        for y in range(10, 13):
+            base.putpixel((x, y), 0)
+    for angle in (0, 30, 90, 137, 180, -20, 270, 359.5):
+        rotated = rotate_image(base, angle, fill=255)
+        arr = 255.0 - np.asarray(rotated, dtype=float)
+        total = arr.sum()
+        ys, xs = np.mgrid[0:arr.shape[0], 0:arr.shape[1]]
+        cx = (arr * (xs + 0.5)).sum() / total
+        cy = (arr * (ys + 0.5)).sum() / total
+        px, py = rotate_point((21.5, 11.5), base.size, rotated.size, angle)
+        assert abs(cx - px) < 1.0 and abs(cy - py) < 1.0, (angle, (cx, cy), (px, py))
+        # Rückrichtung bildet auf den Ausgangspunkt zurück
+        bx, by = rotate_point((px, py), rotated.size, base.size, -angle)
+        assert abs(bx - 21.5) < 1e-6 and abs(by - 11.5) < 1e-6
+    assert rotate_image(base, 90).size == (50, 80)         # Querformat -> Hochformat
+    assert rotate_image(base, 0) is base and rotate_image(base, 360) is base
+    assert rotate_image(base, 45).size[0] > 80              # Leinwand wächst mit
+    vx, vy = rotate_vector((1.0, 0.0), 90)                  # nach rechts -> nach oben
+    assert abs(vx) < 1e-9 and abs(vy + 1.0) < 1e-9
+
+
+def test_rotated_heightmap_and_export() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        image = os.path.join(tmp, "motiv.png")
+        Image.fromarray((np.random.rand(200, 400) * 255).astype(np.uint8)).save(image)
+        assert load_heightmap(image, 100).shape == (50, 100)
+        assert load_heightmap(image, 100, rotation_deg=90).shape == (200, 100)
+        params = LithophaneParams(width_mm=100, resolution_px=60, rotation_deg=90)
+        info = generate(image, os.path.join(tmp, "r.step"), params)
+        assert abs(info["width_mm"] - 100) < 1e-6
+        assert abs(info["height_mm"] - 200) < 1.0      # 400x200 gedreht = 200x400 -> 1:2
+        assert abs(info["aspect_ratio"] - 2.0) < 0.02
+
+
+def test_relief_direction() -> None:
+    """Zum Betrachter hin: gleiches Volumen/Maße, aber Bildzeilen gespiegelt (y)."""
+    heightmap = np.ones((10, 10))
+    heightmap[:5, :] = 0.0                                   # obere Bildhälfte schwarz = dick
+    away = LithophaneParams(width_mm=10, relief_direction=RELIEF_AWAY)
+    toward = LithophaneParams(width_mm=10, relief_direction=RELIEF_TOWARD)
+    t_away, _ = _thickness_and_mask(heightmap, away)
+    t_toward, _ = _thickness_and_mask(heightmap, toward)
+    assert t_away[0, 0] > t_away[-1, 0]                       # dick bei kleinem y
+    assert t_toward[0, 0] < t_toward[-1, 0]                   # dick bei großem y
+    assert np.array_equal(t_toward, np.flipud(t_away))
+    # Skizzen wandern mit dem Motiv (gespiegelt, nicht verschoben)
+    poly = [(0, 0), (10, 0), (10, 3), (0, 3)]                # oberer Bildstreifen
+    a = LithophaneParams(width_mm=10, sketches=[poly], relief_direction=RELIEF_AWAY)
+    t = LithophaneParams(width_mm=10, sketches=[poly], relief_direction=RELIEF_TOWARD)
+    _, keep_a = _thickness_and_mask(heightmap, a)
+    _, keep_t = _thickness_and_mask(heightmap, t)
+    assert keep_a[0].all() and not keep_a[-1].any()
+    assert keep_t[-1].all() and not keep_t[0].any()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        image = os.path.join(tmp, "m.png")
+        yy, xx = np.mgrid[0:100, 0:100]
+        Image.fromarray((255 * (0.5 + 0.5 * np.sin(xx / 9.0) * (yy / 100.0))).astype(np.uint8)).save(image)
+        results = {}
+        for name, direction in (("away", RELIEF_AWAY), ("toward", RELIEF_TOWARD)):
+            params = LithophaneParams(width_mm=50, resolution_px=40,
+                                      sketches=[[(5, 5), (30, 5), (30, 20), (5, 20)]],
+                                      relief_direction=direction)
+            info = generate(image, os.path.join(tmp, name + ".step"), params)
+            d = describe_model(load_heightmap(image, 40), params)
+            assert abs(d["volume_cm3"] - info["volume_cm3"]) < 1e-6      # Vorabwerte exakt
+            results[name] = info
+        assert abs(results["away"]["volume_cm3"] - results["toward"]["volume_cm3"]) < 0.05
+        assert abs(results["away"]["width_mm"] - results["toward"]["width_mm"]) < 1e-6
+
+
 if __name__ == "__main__":
+    test_rotation_mapping_matches_image()
+    test_rotated_heightmap_and_export()
+    test_relief_direction()
     test_describe_model_matches_real_export()
     test_formatting()
     test_merged_disjoint_sketches()

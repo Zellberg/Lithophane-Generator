@@ -8,6 +8,7 @@ OpenCascade (CadQuery) als STEP- oder STL-Datei exportiert.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -22,6 +23,16 @@ Polygon = List[Point]
 KEEP_INSIDE = "inside"
 KEEP_OUTSIDE = "outside"
 
+# Reliefrichtung relativ zum Betrachter. In beiden Fällen liegt die ebene Seite bei
+# z = 0 (so wird gedruckt: ebene Seite nach unten), das Relief wächst nach +z.
+#  - RELIEF_AWAY:   Betrachter sieht die ebene Seite (Blick von z < 0), das Relief
+#                   zeigt vom Betrachter weg.
+#  - RELIEF_TOWARD: Betrachter sieht die Reliefseite (Blick von z > 0), das Relief
+#                   zeigt zum Betrachter hin. Das Modell wird dafür gespiegelt, damit
+#                   das Bild von der Ansichtsseite aus seitenrichtig erscheint.
+RELIEF_AWAY = "away"
+RELIEF_TOWARD = "toward"
+
 
 @dataclass
 class LithophaneParams:
@@ -35,6 +46,8 @@ class LithophaneParams:
     blur_px: float = 0.0
     invert: bool = False
     keep_mode: str = KEEP_INSIDE
+    rotation_deg: float = 0.0          # Bilddrehung, positiv = gegen den Uhrzeigersinn
+    relief_direction: str = RELIEF_AWAY
     # Skizzen in ZELLkoordinaten der Höhenkarte (Umrechnung: sketches_to_cells)
     sketches: List[Polygon] = field(default_factory=list)
 
@@ -60,19 +73,59 @@ def sketches_to_cells(
     return [[(x * sx, y * sy) for x, y in polygon] for polygon in sketches]
 
 
+def _is_zero_rotation(angle_deg: float) -> bool:
+    return abs(((angle_deg + 180.0) % 360.0) - 180.0) < 1e-9
+
+
+def rotate_image(image: Image.Image, angle_deg: float, fill=(255, 255, 255)) -> Image.Image:
+    """Bild um einen beliebigen Winkel drehen (positiv = gegen den Uhrzeigersinn).
+
+    Die Leinwand wird vergrößert (nichts wird abgeschnitten); neue Ecken werden mit
+    `fill` gefüllt (Weiß = dünnste Stelle, nur Grundplatte). Vielfache von 90° sind
+    verlustfrei.
+    """
+    if _is_zero_rotation(angle_deg):
+        return image
+    if image.mode == "L" and isinstance(fill, tuple):
+        fill = fill[0]
+    return image.rotate(angle_deg % 360.0, resample=Image.BICUBIC, expand=True,
+                        fillcolor=fill)
+
+
+def rotate_vector(v: Point, angle_deg: float) -> Point:
+    """Richtungsvektor wie die Bilddrehung drehen (Bildkoordinaten, y nach unten)."""
+    a = math.radians(angle_deg)
+    c, s = math.cos(a), math.sin(a)
+    return (v[0] * c + v[1] * s, -v[0] * s + v[1] * c)
+
+
+def rotate_point(
+    p: Point, from_size: Tuple[float, float], to_size: Tuple[float, float], angle_deg: float
+) -> Point:
+    """Punkt so abbilden, wie `rotate_image` das Bild abbildet.
+
+    Gedreht wird um die Bildmitte; die Mitte des Quellbilds landet in der Mitte des
+    (bei Drehung vergrößerten) Zielbilds. Für die Rückrichtung -angle_deg verwenden
+    und from_size/to_size vertauschen.
+    """
+    vx, vy = rotate_vector((p[0] - from_size[0] / 2.0, p[1] - from_size[1] / 2.0), angle_deg)
+    return (to_size[0] / 2.0 + vx, to_size[1] / 2.0 + vy)
+
+
 def load_heightmap(
     path: str,
     resolution_px: int,
     invert: bool = False,
     gamma: float = 1.0,
     blur_px: float = 0.0,
+    rotation_deg: float = 0.0,
 ) -> np.ndarray:
     """Bild laden und in eine normalisierte Höhenkarte (0..1) umwandeln.
 
     Rückgabe: 2D-Array, Wert 0 = maximale Materialstärke (schwarz),
     Wert 1 = Grundplattendicke (weiß).
     """
-    image = Image.open(path).convert("L")
+    image = rotate_image(Image.open(path).convert("L"), rotation_deg, fill=255)
     new_size = heightmap_size(image.size, resolution_px)
     image = image.resize(new_size, Image.LANCZOS)
     if blur_px > 0:
@@ -129,6 +182,19 @@ def sketch_mask(
     return inside_any
 
 
+def _thickness_and_mask(
+    heightmap: np.ndarray, params: LithophaneParams
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Dickenkarte und Behalten-Maske in Modellorientierung (je Zeile ein y-Wert)."""
+    thickness = params.base_thickness_mm + (1.0 - heightmap) * params.relief_depth_mm
+    keep = sketch_mask(heightmap, params.sketches, params.keep_mode)
+    if params.relief_direction == RELIEF_TOWARD:
+        # Blick von der Reliefseite (+z): y zeigt nach oben, daher Bildzeilen umkehren
+        thickness = np.flipud(thickness)
+        keep = np.flipud(keep)
+    return thickness, keep
+
+
 def build_lithophane(
     heightmap: np.ndarray,
     params: LithophaneParams,
@@ -145,8 +211,7 @@ def build_lithophane(
 
     height, width = heightmap.shape
     pixel_size = params.width_mm / width
-    thickness = params.base_thickness_mm + (1.0 - heightmap) * params.relief_depth_mm
-    keep = sketch_mask(heightmap, params.sketches, params.keep_mode)
+    thickness, keep = _thickness_and_mask(heightmap, params)
     if not keep.any():
         raise ValueError(
             "Keine Zellen innerhalb der Skizzen. Bitte Skizze über das Motiv zeichnen "
@@ -246,12 +311,11 @@ def describe_model(heightmap: np.ndarray, params: LithophaneParams) -> dict:
     `build_lithophane`; die Dateigrößen sind Schätzungen (STL binär: exakt).
     """
     height, width = heightmap.shape
-    keep = sketch_mask(heightmap, params.sketches, params.keep_mode)
+    thickness, keep = _thickness_and_mask(heightmap, params)
     cells = int(keep.sum())
     if cells == 0:
         raise ValueError("Keine Zellen innerhalb der Skizzen.")
     pixel = params.width_mm / width
-    thickness = params.base_thickness_mm + (1.0 - heightmap) * params.relief_depth_mm
     node_z = np.pad(thickness, 1, mode="edge")
     z00 = node_z[0:height, 0:width]
     z10 = node_z[0:height, 1:width + 1]
@@ -376,6 +440,7 @@ def generate(
         invert=params.invert,
         gamma=params.gamma,
         blur_px=params.blur_px,
+        rotation_deg=params.rotation_deg,
     )
     if progress:
         progress(0.02, "Bild geladen.")
@@ -417,6 +482,7 @@ def generate_separate(
         invert=params.invert,
         gamma=params.gamma,
         blur_px=params.blur_px,
+        rotation_deg=params.rotation_deg,
     )
     paths = numbered_output_paths(output_path, len(polygons))
     total = len(polygons)

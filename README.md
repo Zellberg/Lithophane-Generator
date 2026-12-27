@@ -15,6 +15,23 @@ Motiv zeichnen, die das berechnete Lithophan begrenzen.
   - Auflösung (Pixel entlang der Breite)
   - Gamma-Korrektur und Weichzeichnen (Gauß) für die Helligkeitsverteilung
   - Invertieren (dunkel = dünn, für Negative/Folien)
+- **Bild drehen:** Feld „Drehen (°)“ unter „Bild“ (beliebiger Winkel, positiv = gegen den
+  Uhrzeigersinn; Tasten −90° / +90°; Eingabe mit Enter bestätigen). Die Leinwand wird
+  vergrößert, nichts wird abgeschnitten; neue Ecken sind weiß (= nur Grundplatte). Mit
+  „Skizzen mitdrehen“ (Standard) wandern bereits gezeichnete Skizzen und Hilfslinien mit dem
+  Motiv. Die Breite (mm) bezieht sich auf das gedrehte Bild. Per Kommandozeile: `--rotate 15`.
+- **Reliefrichtung** (Auswahlfeld unter den Parametern):
+  - *Vom Betrachter weg (ebene Seite vorn):* der Betrachter sieht die glatte Seite, das Relief
+    liegt dahinter (Standard, wie bisher).
+  - *Zum Betrachter hin (Relief vorn):* der Betrachter sieht die Reliefseite, das Relief ragt zu
+    ihm hin. Das Modell wird dafür gespiegelt, damit das Bild von der Ansichtsseite aus
+    seitenrichtig erscheint (Skizzen werden mitgespiegelt). Maße und Volumen bleiben gleich.
+  - In beiden Fällen liegt die ebene Seite bei z = 0 (zum Drucken nach unten legen), das Relief
+    wächst nach +z. Per Kommandozeile: `--relief weg|hin`.
+- **Skizzen verschieben** (Werkzeug „Auswahl“): Skizze anklicken und mit gedrückter Maustaste
+  ziehen (rastet am Raster, an Objektpunkten und Hilfslinien ein; Esc bricht ab), Pfeiltasten
+  verschieben um 1 mm (Umschalt: 10 mm), oder Versatz dx/dy in mm eingeben und „Verschieben“
+  klicken. Die Auswahl zeigt Breite, Höhe und Mitte in mm.
 - **2D-Skizzen über das Motiv legen** (Werkzeugleiste über der Zeichenfläche):
   - **Pfad** – Polygon aus beliebig gemischten Segmenten: *Linie*, *3-Punkt-Rundung*
     (Zwischenpunkt, dann Endpunkt) und *Spline* (beliebig viele Punkte, Enter/Doppelklick
@@ -64,14 +81,6 @@ Motiv zeichnen, die das berechnete Lithophan begrenzen.
   halbfertige Datei zurück und eine vorhandene Zieldatei bleibt unverändert.
 
 ## Installation
-
-**Wichtig: Python-Version.** Benötigt wird Python **3.10 bis 3.13**. Neuere
-Versionen (3.14, 3.15) werden von `cadquery` bzw. dessen OpenCascade-Bindung
-`OCP` noch nicht unterstützt — `pip install` endet dann mit
-„Could not find a version that satisfies the requirement OCP“. Passt die
-Version nicht, zusätzlich eine passende Version von python.org installieren
-(kann parallel existieren) und die Umgebung damit neu anlegen:
-`py -3.12 -m venv .venv`
 
 ```bash
 python -m venv .venv
@@ -138,17 +147,3 @@ Optionen: `--width`, `--base`, `--depth`, `--resolution`, `--gamma`, `--blur`,
 - Kreise, Rundungen und Splines werden beim Zeichnen in feine Polygonzüge umgewandelt;
   Spiegeln und Kopieren wirken dadurch auf alle Elemente gleich.
 - Der Rastermaßstab folgt der eingestellten Breite (mm); Skizzen bleiben am Bild verankert.
-
-## Fehlerbehebung
-
-| Problem | Ursache | Lösung |
-|---|---|---|
-| Desktop-Starter: Fenster blitzt kurz auf und schließt sich | Pakete (`cadquery`, `numpy`, `Pillow`) sind nicht installiert; `pythonw` bricht lautlos ab | Eingabeaufforderung im Projektordner öffnen: `pip install -r requirements.txt` |
-| Meldung „Python wurde nicht gefunden“ | Python fehlt oder PATH-Haken beim Setup gefehlt | Python von python.org installieren, Option „Add python.exe to PATH“ aktivieren |
-| Meldung „Python was not found“ (Microsoft Store) | Store-Stellvertreter statt echter Installation | Python von python.org installieren; unter „Einstellungen → Apps“ die App-Installer-Aliasse deaktivieren |
-| GUI startet, aber Fenster bleibt leer / Bild fehlt | Auflösung zu hoch oder Vorschau nicht aktualisiert | „Auflösung (Pixel)“ auf 100–120 senken, „Vorschau aktualisieren“ klicken |
-
-Der Starter prüft beim Start automatisch, ob alle Pakete vorhanden sind. Schlägt
-die Prüfung fehl, erscheint die Fehlermeldung im Fenster (statt lautlosem Abbruch)
-sowie der Lösungshinweis; zusätzlich wird die Meldung in
-`%TEMP%\lithophane_start.log` geschrieben.
