@@ -10,7 +10,14 @@ from __future__ import annotations
 import multiprocessing
 import sys
 
-from lithophane.core import LithophaneParams, format_aspect_ratio, format_bytes, generate
+from lithophane.core import (
+    RELIEF_AWAY,
+    RELIEF_TOWARD,
+    LithophaneParams,
+    format_aspect_ratio,
+    format_bytes,
+    generate,
+)
 
 
 def run_cli(argv=None) -> int:
@@ -28,6 +35,11 @@ def run_cli(argv=None) -> int:
     parser.add_argument("--gamma", type=float, default=1.0)
     parser.add_argument("--blur", type=float, default=0.0, help="Weichzeichnen in px")
     parser.add_argument("--invert", action="store_true", help="Hell = dick")
+    parser.add_argument("--rotate", type=float, default=0.0,
+                        help="Bild drehen in Grad (positiv = gegen den Uhrzeigersinn)")
+    parser.add_argument("--relief", choices=("weg", "hin"), default="weg",
+                        help="Reliefrichtung: weg = vom Betrachter weg (ebene Seite "
+                             "vorn), hin = zum Betrachter hin (Relief vorn)")
     args = parser.parse_args(argv)
 
     params = LithophaneParams(
@@ -38,6 +50,8 @@ def run_cli(argv=None) -> int:
         gamma=args.gamma,
         blur_px=args.blur,
         invert=args.invert,
+        rotation_deg=args.rotate,
+        relief_direction=RELIEF_TOWARD if args.relief == "hin" else RELIEF_AWAY,
     )
 
     def progress(fraction: float, message: str) -> None:

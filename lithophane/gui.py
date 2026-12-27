@@ -23,6 +23,8 @@ from PIL import Image, ImageTk
 from .core import (
     KEEP_INSIDE,
     KEEP_OUTSIDE,
+    RELIEF_AWAY,
+    RELIEF_TOWARD,
     LithophaneParams,
     Point,
     describe_model,
@@ -32,6 +34,9 @@ from .core import (
     generate_separate,
     load_heightmap,
     numbered_output_paths,
+    rotate_image,
+    rotate_point,
+    rotate_vector,
     sketch_mask,
     sketches_to_cells,
     temp_output_path,
@@ -80,8 +85,9 @@ TOOLS = [
 ]
 
 TOOL_HINTS = {
-    "select": "Auswahl: Skizze anklicken (Klick ins Leere hebt die Auswahl auf). "
-              "Entf löscht die ausgewählte Skizze.",
+    "select": "Auswahl: Skizze anklicken und mit gedrückter Maustaste ziehen = verschieben "
+              "(Esc bricht ab). Pfeiltasten verschieben um 1 mm (Umschalt: 10 mm), "
+              "Entf löscht.",
     "path": "Pfad: Klick setzt den Startpunkt, weitere Klicks je nach Segmentart "
             "(Linie: Endpunkt; Rundung: Zwischenpunkt, dann Endpunkt; Spline: beliebig "
             "viele Punkte, Enter/Doppelklick beendet das Segment). Doppelklick oder "
@@ -96,6 +102,16 @@ TOOL_HINTS = {
               "dann eine Hilfslinie anklicken – oder zwei Punkte als Spiegelachse setzen.",
     "copy": "Kopieren: Skizze wählen, Basispunkt klicken, dann beliebig oft die "
             "Zielpunkte klicken. Esc beendet.",
+}
+
+RELIEF_LABELS = {
+    RELIEF_AWAY: "Vom Betrachter weg (ebene Seite vorn)",
+    RELIEF_TOWARD: "Zum Betrachter hin (Relief vorn)",
+}
+RELIEF_HELP = {
+    RELIEF_AWAY: "Betrachter sieht die ebene Seite, das Relief liegt dahinter.",
+    RELIEF_TOWARD: "Betrachter sieht die Reliefseite; Modell wird gespiegelt, "
+                   "damit das Bild von dort seitenrichtig ist.",
 }
 
 SNAP_NAMES = {"point": "Objektpunkt", "intersection": "Schnittpunkt",
@@ -151,7 +167,10 @@ class LithophaneApp(tk.Tk):
         height = min(940, self.winfo_screenheight() - 90)
         self.geometry(f"{width}x{height}+10+10")
 
-        self.image: Optional[Image.Image] = None
+        self.image: Optional[Image.Image] = None          # angezeigtes (gedrehtes) Bild
+        self.image_orig: Optional[Image.Image] = None     # Original ohne Drehung
+        self.rotation_applied = 0.0
+        self.drag: Optional[dict] = None
         self.image_path: Optional[str] = None
         self.display_scale = 1.0
         self.heightmap: Optional[np.ndarray] = None
@@ -219,6 +238,12 @@ class LithophaneApp(tk.Tk):
         self.sel_text = tk.StringVar(value="")
         self.sel_construction = tk.BooleanVar(value=False)
         self._sync_lock = False
+        self.rotation = tk.StringVar(value="0")
+        self.rotate_sketches = tk.BooleanVar(value=True)
+        self.relief_label = tk.StringVar(value=RELIEF_LABELS[RELIEF_AWAY])
+        self.relief_help = tk.StringVar(value=RELIEF_HELP[RELIEF_AWAY])
+        self.move_dx = tk.StringVar(value="0")
+        self.move_dy = tk.StringVar(value="0")
 
         main = ttk.Frame(self, padding=8)
         main.pack(fill=tk.BOTH, expand=True)
@@ -318,6 +343,11 @@ class LithophaneApp(tk.Tk):
         if sys.platform == "darwin":
             self.canvas.bind("<Button-2>", self._on_right_click)
         self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<B1-Motion>", self._on_b1_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            self.canvas.bind(f"<{key}>", lambda e, a=dx, b=dy: self._nudge(a, b, 1.0))
+            self.canvas.bind(f"<Shift-{key}>", lambda e, a=dx, b=dy: self._nudge(a, b, 10.0))
         self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Enter>", lambda e: self.canvas.focus_set())
         self.canvas.bind("<Escape>", self._on_escape)
@@ -337,6 +367,22 @@ class LithophaneApp(tk.Tk):
         )
         self.file_label = ttk.Label(file_frame, text="Kein Bild geladen", wraplength=240)
         self.file_label.pack(fill=tk.X, pady=(4, 0))
+
+        rot = ttk.Frame(file_frame)
+        rot.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(rot, text="Drehen (°)").pack(side=tk.LEFT)
+        self.rot_spin = ttk.Spinbox(rot, from_=-360, to=360, increment=1, width=6,
+                                    textvariable=self.rotation,
+                                    command=self._commit_rotation)
+        self.rot_spin.pack(side=tk.LEFT, padx=(4, 4))
+        self.rot_spin.bind("<Return>", self._commit_rotation)
+        self.rot_spin.bind("<FocusOut>", self._commit_rotation)
+        ttk.Button(rot, text="-90°", width=5,
+                   command=lambda: self._rotate_by(-90)).pack(side=tk.LEFT)
+        ttk.Button(rot, text="+90°", width=5,
+                   command=lambda: self._rotate_by(90)).pack(side=tk.LEFT, padx=(2, 0))
+        ttk.Checkbutton(file_frame, text="Skizzen mitdrehen",
+                        variable=self.rotate_sketches).pack(anchor=tk.W)
 
         param_frame = ttk.LabelFrame(controls, text="Lithophan-Parameter", padding=6)
         param_frame.pack(fill=tk.X, pady=(8, 0))
@@ -372,11 +418,21 @@ class LithophaneApp(tk.Tk):
             var.trace_add("write", lambda *a: self._schedule_info())
         self.keep_mode.trace_add("write", lambda *a: self._schedule_info())
         self.export_mode.trace_add("write", lambda *a: self._schedule_info())
+        self.relief_label.trace_add("write", lambda *a: self._schedule_info())
 
         ttk.Checkbutton(
             param_frame, text="Bild invertieren (dunkel = dünn)",
             variable=self.vars["invert"],
         ).pack(anchor=tk.W, pady=(6, 0))
+
+        ttk.Label(param_frame, text="Reliefrichtung").pack(anchor=tk.W, pady=(6, 0))
+        relief_combo = ttk.Combobox(
+            param_frame, state="readonly", textvariable=self.relief_label,
+            values=list(RELIEF_LABELS.values()))
+        relief_combo.pack(fill=tk.X)
+        relief_combo.bind("<<ComboboxSelected>>", lambda e: self._on_relief_change())
+        ttk.Label(param_frame, textvariable=self.relief_help, wraplength=240,
+                  foreground="#555555").pack(fill=tk.X)
 
         sketch_frame = ttk.LabelFrame(controls, text="Begrenzung durch Skizzen", padding=6)
         sketch_frame.pack(fill=tk.X, pady=(8, 0))
@@ -402,13 +458,10 @@ class LithophaneApp(tk.Tk):
         self.sketch_info = ttk.Label(sketch_frame, text="", wraplength=240)
         self.sketch_info.pack(fill=tk.X, pady=(4, 0))
 
-        preview_frame = ttk.LabelFrame(controls, text="Vorschau", padding=6)
-        preview_frame.pack(fill=tk.X, pady=(8, 0))
-        ttk.Button(preview_frame, text="Vorschau aktualisieren",
-                   command=self.update_preview).pack(fill=tk.X)
-
-        export_frame = ttk.LabelFrame(controls, text="Export", padding=6)
+        export_frame = ttk.LabelFrame(controls, text="Vorschau und Export", padding=6)
         export_frame.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(export_frame, text="Vorschau aktualisieren",
+                   command=self.update_preview).pack(fill=tk.X, pady=(0, 4))
         self.step_button = ttk.Button(export_frame, text="STEP exportieren ...",
                                       command=lambda: self.export(".step"))
         self.step_button.pack(fill=tk.X, pady=1)
@@ -486,6 +539,21 @@ class LithophaneApp(tk.Tk):
             row=1, column=0, columnspan=3, sticky=tk.W, pady=(2, 0))
         self.dim_panels["guide"] = p
 
+        # Auswahl: Skizze verschieben
+        p = ttk.Frame(frame)
+        ttk.Label(p, text="Auswahl verschieben um  dx").grid(row=0, column=0)
+        entry(p, self.move_dx, 6).grid(row=0, column=1, padx=(2, 6))
+        ttk.Label(p, text="dy").grid(row=0, column=2)
+        entry(p, self.move_dy, 6).grid(row=0, column=3, padx=(2, 6))
+        ttk.Label(p, text="mm").grid(row=0, column=4)
+        ttk.Button(p, text="Verschieben", command=self._move_numeric).grid(
+            row=0, column=5, padx=(8, 0))
+        ttk.Label(p, text="dx nach rechts +, dy nach unten +. Mit der Maus ziehen oder "
+                          "Pfeiltasten: 1 mm (Umschalt: 10 mm).",
+                  foreground="#555555").grid(row=1, column=0, columnspan=6, sticky=tk.W,
+                                             pady=(2, 0))
+        self.dim_panels["select"] = p
+
         # Werkzeuge ohne feste Maße
         p = ttk.Frame(frame)
         ttk.Label(p, text="Keine festen Maße bei diesem Werkzeug – Längen und Winkel "
@@ -505,7 +573,7 @@ class LithophaneApp(tk.Tk):
 
     def _show_dim_panel(self) -> None:
         tool = self.tool.get()
-        key = tool if tool in ("rect", "circle", "guide") else "none"
+        key = tool if tool in ("rect", "circle", "guide", "select") else "none"
         for name, panel in self.dim_panels.items():
             panel.pack_forget()
         self.dim_panels[key].pack(fill=tk.X, side=tk.TOP)
@@ -660,9 +728,17 @@ class LithophaneApp(tk.Tk):
                  "spline": "Spline-Fläche"}
         self.sel_text.set(
             f"Auswahl: {names.get(shape.kind, 'Skizze')}  "
-            f"B = {width * k:.2f} mm  H = {height * k:.2f} mm")
+            f"B = {width * k:.2f} mm  H = {height * k:.2f} mm  "
+            f"Mitte = ({self._shape_center(shape)[0] * k:.2f} | "
+            f"{self._shape_center(shape)[1] * k:.2f}) mm")
         self.sel_construction.set(shape.construction)
         self.sel_check.state(["!disabled"])
+
+    @staticmethod
+    def _shape_center(shape: Shape) -> Point:
+        xs = [p[0] for p in shape.points]
+        ys = [p[1] for p in shape.points]
+        return ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0)
 
     def _toggle_selected_construction(self) -> None:
         if self.selected is not None and 0 <= self.selected < len(self.shapes):
@@ -673,7 +749,7 @@ class LithophaneApp(tk.Tk):
 
     def _get_heightmap(self, params: LithophaneParams) -> np.ndarray:
         key = (self.image_path, params.resolution_px, params.invert,
-               params.gamma, params.blur_px)
+               params.gamma, params.blur_px, params.rotation_deg)
         if self._hm_cache is not None and self._hm_cache[0] == key:
             return self._hm_cache[1]
         heightmap = load_heightmap(
@@ -682,6 +758,7 @@ class LithophaneApp(tk.Tk):
             invert=params.invert,
             gamma=params.gamma,
             blur_px=params.blur_px,
+            rotation_deg=params.rotation_deg,
         )
         self._hm_cache = (key, heightmap)
         return heightmap
@@ -746,6 +823,10 @@ class LithophaneApp(tk.Tk):
         if files > 1:
             lines.insert(0, f"{files} Dateien werden erzeugt (Basisname_01, _02, ...).")
         cell = params.width_mm / heightmap.shape[1]
+        if abs(params.rotation_deg) > 1e-9:
+            lines.append(f"Bild gedreht um {params.rotation_deg:g}° "
+                         "(Breite bezieht sich auf das gedrehte Bild).")
+        lines.append(f"Reliefrichtung: {RELIEF_LABELS[params.relief_direction]}.")
         lines.append(f"Hinweis: Maße sind auf ganze Zellen von {cell:.2f} mm gerundet "
                      "(höhere Auflösung = genauer, aber größere Dateien).")
         self._set_info("\n".join(lines))
@@ -821,20 +902,21 @@ class LithophaneApp(tk.Tk):
             mult = factors[k % 3] * 10 ** (k // 3)
         return step * mult
 
-    def _key_points(self) -> List[Point]:
+    def _key_points(self, exclude: Optional[int] = None) -> List[Point]:
         pts: List[Point] = []
-        for shape in self.shapes:
-            pts.extend(shape.snap_points)
+        for idx, shape in enumerate(self.shapes):
+            if idx != exclude:
+                pts.extend(shape.snap_points)
         pts.extend(self.path_keys)
         pts.extend(self.pending)
         return pts
 
-    def _snap(self, event) -> Tuple[Point, Optional[str]]:
+    def _snap(self, event, exclude: Optional[int] = None) -> Tuple[Point, Optional[str]]:
         raw = (event.x / self.display_scale, event.y / self.display_scale)
         tol = SNAP_PX / self.display_scale
         grid = self._grid_step_px() if self.grid_snap.get() else None
         if self.obj_snap.get():
-            return snap_point(raw, tol, self._key_points(), self.guides, grid)
+            return snap_point(raw, tol, self._key_points(exclude), self.guides, grid)
         return snap_point(raw, tol, (), (), grid)
 
     def _raw(self, event) -> Point:
@@ -865,15 +947,75 @@ class LithophaneApp(tk.Tk):
         if not path:
             return
         try:
-            self.image = Image.open(path).convert("RGB")
+            loaded = Image.open(path).convert("RGB")
         except Exception as exc:
             messagebox.showerror("Fehler", f"Bild konnte nicht geladen werden:\n{exc}")
             return
+        self.image_orig = loaded
+        self.image = loaded
+        self.rotation_applied = 0.0
+        self.rotation.set("0")
         self.image_path = path
-        self.file_label.config(text=path)
+        self.file_label.config(text=os.path.basename(path))
         self.preview_pil = None
         self._hm_cache = None
         self._photo_key = None
+        self._fit_canvas_to_image()
+        self.update_preview()
+
+    def _relief_direction(self) -> str:
+        for key, label in RELIEF_LABELS.items():
+            if label == self.relief_label.get():
+                return key
+        return RELIEF_AWAY
+
+    def _on_relief_change(self) -> None:
+        self.relief_help.set(RELIEF_HELP[self._relief_direction()])
+        self._schedule_info()
+
+    def _rotate_by(self, delta: float) -> None:
+        current = self._num_any(self.rotation)
+        value = (self.rotation_applied if current is None else current) + delta
+        value = ((value + 180.0) % 360.0) - 180.0
+        self.rotation.set(f"{value:g}")
+        self._commit_rotation()
+
+    def _commit_rotation(self, event=None) -> None:
+        """Eingegebenen Drehwinkel (Grad, gegen den Uhrzeigersinn) auf das Bild anwenden."""
+        if self.image_orig is None:
+            return
+        angle = self._num_any(self.rotation)
+        if angle is None:
+            self.rotation.set(f"{self.rotation_applied:g}")
+            return
+        if abs(angle - self.rotation_applied) < 1e-9:
+            return
+        self._apply_rotation(angle)
+
+    def _apply_rotation(self, angle: float) -> None:
+        old_angle = self.rotation_applied
+        old_size = self.image.size
+        orig_size = self.image_orig.size
+        new_image = rotate_image(self.image_orig, angle)
+        new_size = new_image.size
+        if self.rotate_sketches.get() and (self.shapes or self.guides):
+            # Skizzen und Hilfslinien wandern mit dem Motiv: erst zurück auf das
+            # Originalbild abbilden, dann mit dem neuen Winkel vorwärts.
+            def follow(p: Point) -> Point:
+                original = rotate_point(p, old_size, orig_size, -old_angle)
+                return rotate_point(original, orig_size, new_size, angle)
+
+            delta = angle - old_angle
+            self.shapes = [sh.transformed(follow) for sh in self.shapes]
+            self.guides = [Guide(follow(g.point), rotate_vector(g.direction, delta))
+                           for g in self.guides]
+        self._reset_transient()
+        self.drag = None
+        self.image = new_image
+        self.rotation_applied = angle
+        self.preview_pil = None
+        self._photo_key = None
+        self._hm_cache = None
         self._fit_canvas_to_image()
         self.update_preview()
 
@@ -951,6 +1093,9 @@ class LithophaneApp(tk.Tk):
 
         if tool == "select":
             self.selected = self._pick_shape(self._raw(event))
+            if self.selected is not None:
+                self.drag = {"idx": self.selected, "ref": pt,
+                             "orig": self.shapes[self.selected], "moved": False}
         elif tool == "path":
             self._path_click(pt)
         elif tool == "spline":
@@ -991,7 +1136,58 @@ class LithophaneApp(tk.Tk):
     def _on_right_click(self, event) -> None:
         self.undo_point()
 
+    def _on_b1_motion(self, event) -> None:
+        """Maus bewegt mit gedrückter Taste: Skizze ziehen, sonst normale Mausbewegung."""
+        if self.drag is None or self.tool.get() != "select" or self.image is None:
+            self._on_motion(event)
+            return
+        drag = self.drag
+        pt, kind = self._snap(event, exclude=drag["idx"])
+        self.cursor, self.cursor_kind = pt, kind
+        dx, dy = pt[0] - drag["ref"][0], pt[1] - drag["ref"][1]
+        if not drag["moved"] and math.hypot(dx, dy) * self.display_scale < 3:
+            return                                   # kleine Zitterbewegung beim Klicken
+        drag["moved"] = True
+        self.shapes[drag["idx"]] = drag["orig"].transformed(
+            lambda p: translate_point(p, dx, dy))
+        k = self._mm_per_px()
+        self.coord_text.set(f"Verschieben: dx = {dx * k:.2f} mm   dy = {dy * k:.2f} mm")
+        self.redraw()
+
+    def _on_release(self, event) -> None:
+        if self.drag is not None:
+            self.drag = None
+            self.redraw()
+
+    def _move_selected(self, dx_px: float, dy_px: float) -> None:
+        if self.selected is None or not (0 <= self.selected < len(self.shapes)):
+            return
+        self.shapes[self.selected] = self.shapes[self.selected].transformed(
+            lambda p: translate_point(p, dx_px, dy_px))
+        self.redraw()
+
+    def _nudge(self, sx: int, sy: int, step_mm: float) -> None:
+        if self.tool.get() == "select" and self.image is not None:
+            self._move_selected(sx * self._to_px(step_mm), sy * self._to_px(step_mm))
+
+    def _move_numeric(self) -> None:
+        if self.selected is None:
+            messagebox.showinfo("Hinweis", "Bitte zuerst eine Skizze auswählen.")
+            return
+        dx, dy = self._num_any(self.move_dx), self._num_any(self.move_dy)
+        if dx is None or dy is None:
+            messagebox.showwarning("Eingabe", "Bitte dx und dy als Zahl eingeben.")
+            return
+        self._move_selected(self._to_px(dx), self._to_px(dy))
+
     def _on_escape(self, event) -> None:
+        if self.drag is not None:
+            # Ziehen abbrechen: ursprüngliche Lage wiederherstellen
+            if 0 <= self.drag["idx"] < len(self.shapes):
+                self.shapes[self.drag["idx"]] = self.drag["orig"]
+            self.drag = None
+            self.redraw()
+            return
         if self.pending or self.anchor is not None or self.path_pts:
             self._reset_transient()
         else:
@@ -1257,6 +1453,8 @@ class LithophaneApp(tk.Tk):
         params.blur_px = float(self.vars["blur_px"].get())
         params.invert = bool(self.vars["invert"].get())
         params.keep_mode = self.keep_mode.get()
+        params.rotation_deg = self.rotation_applied
+        params.relief_direction = self._relief_direction()
         if self.image is not None:
             params.sketches = sketches_to_cells(
                 [s.points for s in self.shapes if not s.construction],
